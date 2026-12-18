@@ -1,0 +1,469 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 4224223..21edf6c 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -262,7 +262,7 @@ windows-native-keyring-store = { version = "1.1", default-features = false }
+ # Message loops, the taskbar thumbnail buttons and window styles, and DPAPI
+ # for the sealed copies of the grants (src/credentials.rs). The job object
+ # ends the Soloist child with Spotifast however it exits (src/soloist/owned.rs).
+-windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
++windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_UI_Controls", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+ 
+ [target.'cfg(target_os = "linux")'.dependencies]
+ # Routes only the owned Soloist player through EQ and visualizers. Already
+diff --git a/src/app.rs b/src/app.rs
+index 2d1e9eb..9ad6065 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -2814,7 +2814,7 @@ impl App {
+ 
+     /// The colour to tint the interface with, from the playing art.
+     pub fn now_playing_tint(&self) -> Option<Color32> {
+-        if !self.settings.accent_from_art {
++        if self.ember_glass() || !self.settings.accent_from_art {
+             return None;
+         }
+         let now = self.now_playing()?;
+@@ -2824,7 +2824,7 @@ impl App {
+ 
+     /// The playing art's colours, the accent first, for the visualizer.
+     pub fn now_playing_palette(&self) -> Option<&[[u8; 3]]> {
+-        if !self.settings.accent_from_art {
++        if self.ember_glass() || !self.settings.accent_from_art {
+             return None;
+         }
+         let now = self.now_playing()?;
+@@ -5926,11 +5926,37 @@ impl App {
+ 
+     /// The palette file's colours to show while the system is `dark` or
+     /// light, `None` for Spotifast's own Light or Dark.
++    // Local build only. Use the user's theme file once the catalogue is loaded.
++    // Leave saved theme choices and album-art preferences untouched.
++    pub fn ember_glass(&self) -> bool {
++        match self.settings.custom_theme.as_deref() {
++            Some(name) => name == "Ember Glass.json",
++            None => {
++                self.settings.theme == ThemeChoice::System
++                    && self.settings.cached_palette(false).is_none()
++                    && self.settings.cached_palette(true).is_none()
++            }
++        }
++    }
+     fn custom_palette(&self, dark: bool) -> Option<Palette> {
++        if self.ember_glass() {
++            static GLASS: std::sync::LazyLock<Palette> = std::sync::LazyLock::new(|| {
++                fastframe_theme::parse_palette(include_str!("../assets/ember-glass.json"))
++                    .expect("bundled Ember Glass")
++            });
++            return Some(
++                self.custom_themes
++                    .find("Ember Glass.json")
++                    .map_or(*GLASS, |t| t.palette),
++            );
++        }
+         self.settings.cached_palette(dark)
+     }
+ 
+     fn theme_preference(&self) -> egui::ThemePreference {
++        if self.ember_glass() {
++            return egui::ThemePreference::Dark;
++        }
+         // One palette fixes light or dark; Follow system's light and dark
+         // palettes keep following the system.
+         if let Some(palette) = self.settings.fixed_palette() {
+diff --git a/src/entrypoint.rs b/src/entrypoint.rs
+index 0fd6390..61071a2 100644
+--- a/src/entrypoint.rs
++++ b/src/entrypoint.rs
+@@ -352,6 +352,52 @@ fn format_devices(snapshot: &str) -> String {
+ }
+ 
+ pub(crate) fn run() -> eframe::Result<()> {
++    #[cfg(windows)]
++    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-ember-glass")) {
++        // Probe the real renderer without opening a profile or acquiring a playback session.
++        let mut opts = native_options(false, None, None, Default::default());
++        opts.viewport = opts.viewport.with_visible(false);
++        opts.persist_window = false;
++        opts.persistence_path = Some(std::env::temp_dir().join("ember-glass-probe.ron"));
++        return eframe::run_native(
++            "Ember Glass probe",
++            opts,
++            Box::new(|cc| {
++                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
++                use windows_sys::Win32::Graphics::Dwm::*;
++                let palette = fastframe_theme::parse_palette::<spotifast::theme::Palette>(
++                    include_str!("../assets/ember-glass.json"),
++                );
++                if !palette.is_ok_and(|p| {
++                    p.window.a() == 0x73 && p.panel.a() == 0x6d && p.accent.r() == 0xd5
++                }) {
++                    std::process::exit(21);
++                }
++                hide_native_caption(cc);
++                if !enable_glass(cc) {
++                    std::process::exit(22);
++                }
++                let RawWindowHandle::Win32(handle) = cc.window_handle().unwrap().as_raw() else {
++                    std::process::exit(23)
++                };
++                let mut actual: i32 = 0;
++                // SAFETY: the borrowed HWND and a writable DWORD are valid for this call.
++                let hr = unsafe {
++                    DwmGetWindowAttribute(
++                        handle.hwnd.get() as _,
++                        DWMWA_SYSTEMBACKDROP_TYPE as u32,
++                        std::ptr::from_mut(&mut actual).cast(),
++                        4,
++                    )
++                };
++                std::process::exit(if hr >= 0 && actual == DWMSBT_TRANSIENTWINDOW {
++                    0
++                } else {
++                    24
++                })
++            }),
++        );
++    }
+     // First of all: `--apply-update <job>` makes this process the update
+     // helper, which installs and exits; otherwise the receipt and error an
+     // update relaunch carries are taken out of the arguments.
+@@ -742,7 +788,18 @@ pub(crate) fn run() -> eframe::Result<()> {
+                 }
+                 toolbar
+             };
++            let acrylic = {
++                #[cfg(windows)]
++                {
++                    !app.settings.winamp_window && enable_glass(cc)
++                }
++                #[cfg(not(windows))]
++                {
++                    false
++                }
++            };
+             Ok(Box::new(Shell {
++                acrylic,
+                 app,
+                 recovery_checked: false,
+                 #[cfg(windows)]
+@@ -945,6 +1002,7 @@ fn native_options(
+                 // the top edge and the traffic lights float over it, the way
+                 // every other music player on the platform looks; the interface
+                 // leaves room for them with `theme::titlebar_inset`.
++                .with_transparent(cfg!(windows))
+                 .with_fullsize_content_view(true)
+                 .with_titlebar_shown(false)
+                 .with_title_shown(false)
+@@ -1337,6 +1395,7 @@ mod native_window_tests {
+ /// The eframe adapter around the long-lived [`app::App`]: delegates frames
+ /// and, when the window goes away, hands the state back for the next window.
+ struct Shell {
++    acrylic: bool,
+     app: fastframe_shell::Held<app::App>,
+     /// Whether this window's first frame checked that a monitor shows it.
+     recovery_checked: bool,
+@@ -1386,6 +1445,10 @@ impl Shell {
+         if !std::mem::replace(&mut self.recovery_checked, true) {
+             fastframe_shell::window::recover_offscreen(ctx, frame);
+         }
++        #[cfg(windows)]
++        if self.acrylic && fastframe_titlebar::enabled() {
++            hide_native_caption(frame);
++        }
+         self.read_screen_hz(ctx, frame);
+         let app = &mut *self.app;
+         #[cfg(windows)]
+@@ -1528,6 +1591,72 @@ impl Shell {
+     }
+ }
+ 
++#[cfg(windows)]
++fn enable_glass(cc: &eframe::CreationContext<'_>) -> bool {
++    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
++    use windows_sys::Win32::{Graphics::Dwm::*, UI::Controls::MARGINS};
++    let Ok(handle) = cc.window_handle() else {
++        return false;
++    };
++    let RawWindowHandle::Win32(win) = handle.as_raw() else {
++        return false;
++    };
++    let hwnd = win.hwnd.get() as _;
++    let margins = MARGINS {
++        cxLeftWidth: -1,
++        cxRightWidth: -1,
++        cyTopHeight: -1,
++        cyBottomHeight: -1,
++    };
++    let acrylic = DWMSBT_TRANSIENTWINDOW;
++    // SAFETY: the window and both attribute buffers live through each synchronous call.
++    unsafe {
++        if DwmExtendFrameIntoClientArea(hwnd, &margins) < 0 {
++            return false;
++        }
++        let ok = DwmSetWindowAttribute(
++            hwnd,
++            DWMWA_SYSTEMBACKDROP_TYPE as u32,
++            std::ptr::from_ref(&acrylic).cast(),
++            std::mem::size_of_val(&acrylic) as u32,
++        ) >= 0;
++        log::info!("Ember Glass: Windows acrylic enabled = {ok}");
++        ok
++    }
++}
++
++// Winit retains WS_CAPTION for snap even on an undecorated window. With
++// a full DWM glass frame the Windows caption can show through our header.
++// Keep the sizing and system-menu flags. Winit restores its style on mode
++// changes, so recheck on the window thread and only write on transitions.
++#[cfg(windows)]
++fn hide_native_caption(handle: &impl raw_window_handle::HasWindowHandle) {
++    use raw_window_handle::RawWindowHandle;
++    use windows_sys::Win32::UI::WindowsAndMessaging::*;
++    let Ok(borrowed) = handle.window_handle() else {
++        return;
++    };
++    let RawWindowHandle::Win32(win) = borrowed.as_raw() else {
++        return;
++    };
++    let hwnd = win.hwnd.get() as _;
++    // SAFETY: this is our live top-level window, borrowed on its UI thread.
++    unsafe {
++        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
++        if style & WS_CAPTION != 0 {
++            SetWindowLongW(hwnd, GWL_STYLE, (style & !WS_CAPTION) as i32);
++            SetWindowPos(
++                hwnd,
++                std::ptr::null_mut(),
++                0,
++                0,
++                0,
++                0,
++                SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
++            );
++        }
++    }
++}
+ impl eframe::App for Shell {
+     /// egui's memory stays out of every profile: its options carry a zoom,
+     /// which would be restored over the app's own (settings.zoom) and would
+@@ -1565,10 +1694,9 @@ impl eframe::App for Shell {
+         self.stalls = stalls;
+     }
+ 
+-    /// The mini player's window is see-through where the skin leaves it
+-    /// out; the big window paints itself over eframe's own ground.
++    /// Leave DWM visible under translucent palettes only when acrylic succeeded.
+     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+-        if self.app.settings.winamp_window {
++        if self.app.settings.winamp_window || (self.acrylic && self.app.palette.window.a() < 255) {
+             [0.0; 4]
+         } else {
+             egui::Color32::from_rgba_unmultiplied(12, 12, 12, 180).to_normalized_gamma_f32()
+diff --git a/src/ui/login.rs b/src/ui/login.rs
+index 0d9a02d..61f7c89 100644
+--- a/src/ui/login.rs
++++ b/src/ui/login.rs
+@@ -65,8 +65,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, connecting: bool) {
+                 rect
+             };
+             fastframe_titlebar::drag(ui, drag_rect);
+-            let top = super::blend(palette.window, palette.accent, 0.10);
+-            super::widgets::paint_vertical_gradient(ui, rect, top, palette.window);
++            if !app.ember_glass() {
++                let top = super::blend(palette.window, palette.accent, 0.10);
++                super::widgets::paint_vertical_gradient(ui, rect, top, palette.window);
++            }
+             let waiting = connecting || matches!(app.auth, AuthStatus::WaitingForBrowser { .. });
+             let steps = !waiting && show_steps(app, &ctx);
+             // Two columns share what the window has beside the card's
+diff --git a/src/ui/mod.rs b/src/ui/mod.rs
+index 9dac13c..04ebf64 100644
+--- a/src/ui/mod.rs
++++ b/src/ui/mod.rs
+@@ -37,7 +37,145 @@ use crate::backend::AuthStatus;
+ use crate::model::{Action, Loadable, Page, ToastKind};
+ use crate::theme::{self, Icon};
+ 
++// Keep normal window fullscreen independent of the immersive lyrics page.
++fn window_shortcuts(app: &mut App, ctx: &Context) {
++    let (full, toggle, escape) = ctx.input(|i| {
++        (
++            i.viewport().fullscreen.unwrap_or(false),
++            i.events.iter().any(|e| {
++                matches!(
++                    e,
++                    egui::Event::Key {
++                        key: egui::Key::F11,
++                        pressed: true,
++                        repeat: false,
++                        ..
++                    }
++                )
++            }),
++            i.key_pressed(egui::Key::Escape),
++        )
++    });
++    if app.lyrics_fullscreen.is_some() {
++        if toggle {
++            app.actions.push(Action::SetLyricsFullscreen(false));
++        }
++        return;
++    }
++    if toggle
++        || (full
++            && escape
++            && app.dialog.is_none()
++            && !app.show_devices
++            && !egui::Popup::is_any_open(ctx))
++    {
++        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
++    }
++}
++
++fn glass_controls(
++    ui: &mut egui::Ui,
++    palette: &theme::Palette,
++    labels: &fastframe_titlebar::Labels<'_>,
++) {
++    use egui::{Sense, Vec2, ViewportCommand as Cmd};
++    let (full, max) = ui.input(|i| {
++        (
++            i.viewport().fullscreen.unwrap_or(false),
++            i.viewport().maximized.unwrap_or(false),
++        )
++    });
++    if !full && !fastframe_titlebar::enabled() {
++        return;
++    }
++    egui::Area::new(Id::unique("glass-caption"))
++        .anchor(Align2::RIGHT_TOP, vec2(-10., 9.))
++        .order(egui::Order::Foreground)
++        .movable(false)
++        .show(ui.ctx(), |ui| {
++            ui.spacing_mut().item_spacing.x = 1.;
++            ui.horizontal(|ui| {
++                for (idx, (tip, cmd)) in [
++                    (labels.minimize, Cmd::Minimized(true)),
++                    (
++                        if max { labels.restore } else { labels.maximize },
++                        Cmd::Maximized(!max),
++                    ),
++                    (
++                        if full {
++                            "Exit fullscreen   F11 / Esc"
++                        } else {
++                            "Borderless fullscreen   F11"
++                        },
++                        Cmd::Fullscreen(!full),
++                    ),
++                    (labels.close, Cmd::Close),
++                ]
++                .into_iter()
++                .enumerate()
++                {
++                    if full && idx != 2 {
++                        continue;
++                    }
++                    let (rect, hit) = ui.allocate_exact_size(Vec2::splat(30.), Sense::click());
++                    hit.widget_info(|| {
++                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip)
++                    });
++                    let hot = hit.hovered() || hit.has_focus();
++                    let c = rect.center();
++                    let p = ui.painter();
++                    let fill = if hit.is_pointer_button_down_on() {
++                        palette.surface_active
++                    } else if hot {
++                        palette.surface_hover
++                    } else {
++                        palette.surface
++                    };
++                    p.circle_filled(c, 11., fill);
++                    p.circle_stroke(
++                        c,
++                        11.,
++                        Stroke::new(1., if hot { palette.dim } else { palette.outline }),
++                    );
++                    let ink = Stroke::new(1.4, if hot { palette.text } else { palette.secondary });
++                    let line = |a: Vec2, b: Vec2| {
++                        p.line_segment([c + a, c + b], ink);
++                    };
++                    match idx {
++                        0 => line(vec2(-4., 0.), vec2(4., 0.)),
++                        1 => {
++                            line(vec2(-4., 0.), vec2(4., 0.));
++                            if !max {
++                                line(vec2(0., -4.), vec2(0., 4.));
++                            } else {
++                                line(vec2(-2., -3.), vec2(2., -3.));
++                            }
++                        }
++                        2 => {
++                            for x in [-1., 1.] {
++                                for y in [-1., 1.] {
++                                    let (a, b) = if full { (1.5, 4.8) } else { (4.8, 1.5) };
++                                    let corner = vec2(a * x, a * y);
++                                    line(corner, vec2(b * x, a * y));
++                                    line(corner, vec2(a * x, b * y));
++                                }
++                            }
++                        }
++                        _ => {
++                            line(vec2(-3., -3.), vec2(3., 3.));
++                            line(vec2(-3., 3.), vec2(3., -3.));
++                        }
++                    }
++                    if hit.on_hover_text(tip).clicked() {
++                        ui.ctx().send_viewport_cmd(cmd);
++                    }
++                }
++            });
++        });
++}
++
+ pub fn show(app: &mut App, ui: &mut egui::Ui) {
++    window_shortcuts(app, ui.ctx());
+     let ctx = ui.ctx().clone();
+     let ctx = &ctx;
+     keys::handle(app, ctx);
+@@ -266,6 +404,9 @@ where
+ }
+ 
+ fn page_tint(app: &mut App) -> Option<Color32> {
++    if app.ember_glass() {
++        return None;
++    }
+     let page = app.page().clone();
+     let image = match &page {
+         Page::Playlist(id) => app
+@@ -678,7 +819,15 @@ pub(super) fn window_controls_reservation(
+     topbar_width: f32,
+ ) -> WindowControlsReservation {
+     controls_reservation(
+-        fastframe_titlebar::footprint(ctx, theme::CUSTOM_TOP_BAR_HEIGHT),
++        if cfg!(windows) && ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
++            fastframe_titlebar::Footprint {
++                left: 0.,
++                right: 52.,
++                height: 48.,
++            }
++        } else {
++            fastframe_titlebar::footprint(ctx, theme::CUSTOM_TOP_BAR_HEIGHT)
++        },
+         queue,
+         lyrics,
+         topbar_width,
+@@ -710,7 +859,11 @@ fn caption_buttons(ui: &mut egui::Ui, palette: &theme::Palette, locale: crate::i
+         restore: &restore,
+         close: &close,
+     };
+-    fastframe_titlebar::controls(ui, &style, &labels);
++    if cfg!(windows) {
++        glass_controls(ui, palette, &labels);
++    } else {
++        fastframe_titlebar::controls(ui, &style, &labels);
++    }
+ }
+ 
+ pub fn blend(base: Color32, tint: Color32, amount: f32) -> Color32 {
